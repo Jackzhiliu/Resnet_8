@@ -12,6 +12,20 @@ os.makedirs(FOLDER_resnet, exist_ok=True)
 inchannel = 3
 N_CLASSES = 10  # CIFAR-10
 
+def proj_skip(x_in, out_ch, stride1, in_ch):
+    """Project skip connection: spatial downsample + channel zero-pad."""
+    s = stride1 if isinstance(stride1, int) else int(stride1)
+    if s > 1:
+        x_in = x_in[:, :, ::s, ::s]
+    if in_ch != out_ch:
+        diff = out_ch - in_ch
+        front, back = diff // 2, diff - diff // 2
+        if front > 0:
+            x_in = torch.cat([x_in.new_zeros(x_in.size(0), front, x_in.size(2), x_in.size(3)), x_in], dim=1)
+        if back > 0:
+            x_in = torch.cat([x_in, x_in.new_zeros(x_in.size(0), back, x_in.size(2), x_in.size(3))], dim=1)
+    return x_in
+
 # === Core layer and model classes ===
 class MyLayer:
     def __init__(self, name, paras, stride=1, padding=0, bias=False, activations=mf.my_identity):
@@ -61,20 +75,6 @@ class MyResNet(nn.Module):
         self.no_layers += 1
 
     def forward(self, x):
-
-        def proj_skip(x_in, out_ch, stride1, in_ch):
-            s = stride1 if isinstance(stride1, int) else int(stride1)
-            if s > 1:
-                x_in = x_in[:, :, ::s, ::s]
-            if in_ch != out_ch:
-                diff = out_ch - in_ch
-                front, back = diff // 2, diff - diff // 2
-                if front > 0:
-                    x_in = torch.cat([x_in.new_zeros(x_in.size(0), front, x_in.size(2), x_in.size(3)), x_in], dim=1)
-                if back > 0:
-                    x_in = torch.cat([x_in, x_in.new_zeros(x_in.size(0), back, x_in.size(2), x_in.size(3))], dim=1)
-            return x_in
-
         conv_count   = 0
         block_input  = None
         block_in_ch  = None
@@ -130,20 +130,6 @@ class MyResNet(nn.Module):
         return x
 
     def forward_to_layer(self, x, to_lay):
-        # match the same skip logic used in forward()
-        def proj_skip(x_in, out_ch, stride1, in_ch):
-            s = int(stride1) if not isinstance(stride1, int) else stride1
-            if s > 1:
-                x_in = x_in[:, :, ::s, ::s]
-            if in_ch != out_ch:
-                diff = out_ch - in_ch
-                front, back = diff // 2, diff - diff // 2
-                if front > 0:
-                    x_in = torch.cat([x_in.new_zeros(x_in.size(0), front, x_in.size(2), x_in.size(3)), x_in], dim=1)
-                if back > 0:
-                    x_in = torch.cat([x_in, x_in.new_zeros(x_in.size(0), back, x_in.size(2), x_in.size(3))], dim=1)
-            return x_in
-
         conv_count   = 0
         block_input  = None
         block_in_ch  = None
@@ -180,6 +166,44 @@ class MyResNet(nn.Module):
                 pass
 
         return x
+
+    def forward_cached(self, x):
+        """Forward through all conv layers, caching input to each conv.
+        Returns dict {layer_index: input_tensor_before_that_conv}.
+        Stops before adavg/flat/fc layers."""
+        x = x.float().to(device)
+        cached = {}
+        conv_count   = 0
+        block_input  = None
+        block_in_ch  = None
+        block_stride = 1
+
+        for idx, layer in enumerate(self.layers):
+            if layer.name == 'conv':
+                cached[idx] = x
+                conv_count += 1
+                is_block_conv1 = (conv_count > 1) and (conv_count % 2 == 0)
+                is_block_conv2 = (conv_count > 1) and (conv_count % 2 == 1)
+
+                if is_block_conv1:
+                    block_input  = x
+                    block_in_ch  = x.shape[1]
+                    block_stride = layer.stride
+
+                z = layer.weights(x)
+
+                if is_block_conv2:
+                    skip = proj_skip(block_input, z.shape[1], block_stride, block_in_ch)
+                    z = z + skip
+
+                if layer.activations is f.leaky_relu:
+                    x = f.leaky_relu(z, negative_slope=layer.slope)
+                else:
+                    x = layer.activations(z)
+
+            elif layer.name in ['flat', 'pool', 'adavg', 'fc']:
+                break
+        return cached
 
     def get_weights(self):
         w = []
@@ -569,3 +593,101 @@ for idx in range(len(conv_list)):
     globals()[f'r{idx}'] = lambda loader, i=idx: make_resnet_progressive(i, loader)
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# P1: Single backbone + auxiliary classifiers
+# ═══════════════════════════════════════════════════════════════════════════════
+
+RESNET_SYSTEMS_CONFIG = [
+    # k=0 stem:       conv0, no skip, flat→FC
+    {'conv_idx': 0, 'use_skip': False, 'use_gap': False},
+    # k=1 block1 c1:  conv1, no skip, flat→FC
+    {'conv_idx': 1, 'use_skip': False, 'use_gap': False},
+    # k=2 block1 c2:  conv2, skip from conv1 input, flat→FC
+    {'conv_idx': 2, 'use_skip': True,  'use_gap': False},
+    # k=3 block2 c1:  conv3, no skip, flat→FC
+    {'conv_idx': 3, 'use_skip': False, 'use_gap': False},
+    # k=4 block2 c2:  conv4, skip from conv3 input, flat→FC
+    {'conv_idx': 4, 'use_skip': True,  'use_gap': False},
+    # k=5 block3 c1:  conv5, no skip, flat→FC
+    {'conv_idx': 5, 'use_skip': False, 'use_gap': False},
+    # k=6 block3 c2:  conv6, skip from conv5 input, GAP→FC (full ResNet)
+    {'conv_idx': 6, 'use_skip': True,  'use_gap': True},
+]
+
+
+def build_resnet_multi_system(train_loader, n_classes=N_CLASSES):
+    """Build one backbone (r6) + 6 auxiliary FC classifiers."""
+    backbone = r6(train_loader).to(device)
+
+    aux_classifiers = []
+    with torch.no_grad():
+        for x_sample, _ in train_loader:
+            x_sample = x_sample[:1].float().to(device)
+            break
+
+        cached = backbone.forward_cached(x_sample)
+
+        for k, cfg in enumerate(RESNET_SYSTEMS_CONFIG):
+            conv_idx = cfg['conv_idx']
+            z = backbone.layers[conv_idx].weights(cached[conv_idx])
+
+            if cfg['use_gap']:
+                feat_dim = z.shape[1]                     # C after GAP
+            else:
+                feat_dim = z.shape[1] * z.shape[2] * z.shape[3]  # C*H*W
+
+            if k == len(RESNET_SYSTEMS_CONFIG) - 1:
+                aux_classifiers.append(None)              # system 6 → backbone FC
+            else:
+                temp = nn.Linear(feat_dim, n_classes, bias=False).to(device)
+                aux_classifiers.append(temp.weight.data.clone())
+
+    return backbone, aux_classifiers
+
+
+def evaluate_all_resnet_systems(model, aux_classifiers, systems_config,
+                                data_loader):
+    """Evaluate every system on *data_loader*. Returns list of accuracies (%)."""
+    model.eval()
+    n_sys = len(systems_config)
+    correct = [0] * n_sys
+    total = 0
+    fc_act = model.layers[-1].activations           # torch.sigmoid
+
+    with torch.no_grad():
+        for x_batch, y_batch in data_loader:
+            x_batch = x_batch.to(device)
+            y_batch = y_batch.to(device)
+            total += y_batch.size(0)
+
+            cached = model.forward_cached(x_batch)
+
+            for k, cfg in enumerate(systems_config):
+                conv_idx = cfg['conv_idx']
+                layer = model.layers[conv_idx]
+                z = layer.weights(cached[conv_idx])
+
+                if cfg['use_skip']:
+                    prev = conv_idx - 1
+                    z = z + proj_skip(cached[prev], z.shape[1],
+                                      model.layers[prev].stride,
+                                      cached[prev].shape[1])
+
+                if layer.activations is f.leaky_relu:
+                    x_out = f.leaky_relu(z, negative_slope=layer.slope)
+                else:
+                    x_out = layer.activations(z)
+
+                if cfg['use_gap']:
+                    x_out = f.adaptive_avg_pool2d(x_out, (1, 1))
+
+                x_flat = x_out.view(x_out.size(0), -1)
+
+                fc_w = (aux_classifiers[k] if aux_classifiers[k] is not None
+                        else model.layers[-1].weights.weight.data)
+                output = fc_act(x_flat @ fc_w.t())
+
+                _, predicted = torch.max(output, 1)
+                correct[k] += (predicted == y_batch).sum().item()
+
+    return [100.0 * c / total for c in correct]

@@ -784,3 +784,80 @@ def inc_train_resnet_e2e(
         model.layers[-1].weights.weight.data.copy_(fc_new)
 
     return fil_new, fc_new
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# P1: Single backbone + multi-system training (OPT-1)
+#     One backbone forward per batch → 7× fewer forward_to_layer calls
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def train_all_resnet_systems(model, aux_classifiers, systems_config,
+                             epoch_no, batch_no, x, y,
+                             epochs, gain, auto=True):
+    """
+    Train all 7 systems with ONE backbone forward pass.
+
+    model           : backbone (r6) with all 7 conv layers
+    aux_classifiers : list of FC weight tensors (None for last → backbone FC)
+    systems_config  : RESNET_SYSTEMS_CONFIG list of dicts
+    """
+    with torch.no_grad():
+        cached_inputs = model.forward_cached(x)
+        y_oh = one_hot_embedding(y.long(), model.no_outputs).to(DEVICE).float()
+
+    fun_after = model.layers[-1].activations        # torch.sigmoid
+    scheduled_gain = gain * gain_schedule(epochs, epoch_no)
+
+    for k, cfg in enumerate(systems_config):
+        conv_idx = cfg['conv_idx']
+        use_skip = cfg['use_skip']
+        layer    = model.layers[conv_idx]
+
+        xin = cached_inputs[conv_idx]
+        Wv  = layer.weights.weight.data
+
+        if aux_classifiers[k] is not None:
+            Wc = aux_classifiers[k]
+        else:
+            Wc = model.layers[-1].weights.weight.data
+
+        fun_front = layer.activations
+        a = layer.slope if fun_front is f.leaky_relu else 0.0
+
+        skip_src    = None
+        skip_stride = 1
+        if use_skip:
+            prev = conv_idx - 1
+            skip_src    = cached_inputs[prev]
+            skip_stride = model.layers[prev].stride
+
+        with torch.no_grad():
+            fil_new, fc_new, _, _, _, a_new = inc_solve_2_layer_conv_fc_acce(
+                epoch_no, batch_no,
+                xin, y_oh,
+                ker=0, stri=0,
+                slope=(a if fun_front is f.leaky_relu else 0.0),
+                pool_layer=None,
+                fil=Wv, fc_wei=Wc,
+                fun_front=fun_front, fun_after=fun_after,
+                loop=1,
+                stride=layer.stride,
+                pad=layer.padding,
+                gain=scheduled_gain,
+                auto=auto,
+                use_skip=use_skip,
+                skip_src=skip_src,
+                skip_stride=skip_stride
+            )
+
+        if fun_front is f.leaky_relu:
+            layer.slope = float(a_new)
+
+        layer.weights.weight.data.copy_(fil_new)
+
+        if aux_classifiers[k] is not None:
+            aux_classifiers[k] = fc_new
+        else:
+            model.layers[-1].weights.weight.data.copy_(fc_new)
+
+    return aux_classifiers
