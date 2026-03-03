@@ -161,20 +161,16 @@ best_val = 0.0
 no_improve = 0
 for epoch in range(EPOCHS):
 
-    for m in models:      # optional now; future-proof
+    for m in models:
         m.train()
-    # last_fetch = time.time()
-    for batch_idx, (x, y) in enumerate(train_loader):
-        # print(f"[b{batch_idx}] data_wait={time.time()-last_fetch:.3f}s")
 
+    for batch_idx, (x, y) in enumerate(train_loader):
         x = x.to(DEVICE, non_blocking=True)
         y = y.to(DEVICE, non_blocking=True)
 
         for k, model in enumerate(models):
-            # only r2, r4, …, r18 get skip=True
             pool = 'avg' if k == len(models)-1 else None
             use_skip = (k % 2 == 0) and (k != 0)
-            # t1 = time.time()
             inc_train_resnet_e2e(
                 model, batch_idx, epoch,
                 x, y,
@@ -183,13 +179,8 @@ for epoch in range(EPOCHS):
                 epochs=EPOCHS, gain=LEARNRATE,
                 use_skip=use_skip, auto=True
             )
-            # print(f"[b{batch_idx}] model{k}.step={time.time()-t1:.3f}s")
             if k < len(models)-1:
-                # t2 = time.time()
                 get_set_conv_weights(models[k], models[k+1])
-                # print(f"[b{batch_idx}] conv_copy={time.time()-t2:.3f}s")
-            
-        # last_fetch = time.time()
 
     # ——— end of epoch: evaluate & save —————————————————————
     for m in models:

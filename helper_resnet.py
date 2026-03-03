@@ -211,7 +211,10 @@ def _tune_gain_alpha_closed_form(
 
 # ── low‐level two‐layer solver with an optional skip injection ─────────────────
 
-#### reuse previous gain and alpha value if conditions are already met ###
+#### Split update with snapshot (paper Eq.10) ####
+# Conv/FC are updated in separate paths using frozen snapshots:
+#   Filter path:     forward/backward with frozen fc_w_bar  → update fil_w  (Eq.15)
+#   Classifier path: forward       with frozen fil_w_bar → update fc_w   (Eq.19)
 def inc_solve_2_layer_conv_fc_acce(
     epoch_no, batch_no, in_image, out_image,
     ker, stri, slope,
@@ -224,170 +227,148 @@ def inc_solve_2_layer_conv_fc_acce(
     cur_gain = gain
     cur_alpha_w   = 1.0
     cur_alpha_v   = 1.0
-    cur_reuse_cnt = 0 
+    cur_reuse_cnt = 0
     cur_tuned_cnt = 0
     cur_ok0_cnt   = 0
 
-    # reshape targets to [B, M, 1]
-    out_image = out_image.view(out_image.shape[0], out_image.shape[1], 1).to(DEVICE)
+    B = out_image.shape[0]
+    out_image = out_image.view(B, out_image.shape[1], 1).to(DEVICE)
 
-    # flatten filters: fil_w [F, C_in*kH*kW]
     fil_w = fil.view(fil.shape[0], -1).to(DEVICE)
     fc_w  = fc_wei.to(DEVICE)
 
-    F, C_in, kH, kW = fil.shape
+    F_out, C_in, kH, kW = fil.shape
     M, in_feat = fc_wei.shape
+
+    # ── batch precompute: im2col patches [B, C_in*kH*kW, L] ──
+    all_patches = f.unfold(
+        in_image.to(DEVICE), (kH, kW), stride=stride, padding=pad
+    )
+    L_spatial = all_patches.shape[2]
+
+    # ── batch precompute: skip projection [B, F, L] ──
+    all_skip_vecs = None
+    if use_skip:
+        assert skip_src is not None, "skip_src must be provided when use_skip=True"
+        _skip = skip_src.to(DEVICE)
+        s = int(skip_stride)
+        if s > 1:
+            _skip = _skip[:, :, ::s, ::s]
+        C_in_prev = _skip.shape[1]
+        if C_in_prev != F_out:
+            diff = F_out - C_in_prev
+            pad_front = diff // 2
+            pad_back  = diff - pad_front
+            parts = []
+            if pad_front > 0:
+                parts.append(_skip.new_zeros(_skip.shape[0], pad_front,
+                                             _skip.shape[2], _skip.shape[3]))
+            parts.append(_skip)
+            if pad_back > 0:
+                parts.append(_skip.new_zeros(_skip.shape[0], pad_back,
+                                             _skip.shape[2], _skip.shape[3]))
+            _skip = torch.cat(parts, dim=1)
+        all_skip_vecs = _skip.reshape(_skip.shape[0], F_out, -1)
 
     for _ in range(loop):
 
-        for i in range(out_image.shape[0]):
-            # 1) build im2col patch matrix [C_in*kH*kW, L]
+        # ===== SNAPSHOT: freeze weights at batch start (paper Eq.10) =====
+        fc_w_bar  = fc_w.clone()
+        fil_w_bar = fil_w.clone()
+        fc_w_bar_t = fc_w_bar.t().contiguous()          # OPT-B
 
-            # t0 = time.time()
-            patch = create_matrix_x(in_image[i:i+1].to(DEVICE), fil, stride, pad)[0]
-            # t1 = time.time()
-            y_true = out_image[i]  # [M,1]
+        # ── OPT-3: batch precompute classifier path features (fil_w_bar frozen) ──
+        all_conv_act_bar = torch.matmul(fil_w_bar, all_patches)  # [B, F, L]
+        if use_skip and all_skip_vecs is not None:
+            all_conv_act_bar = all_conv_act_bar + all_skip_vecs
 
-            # 2) conv pre-activation via matrix-multiply
-            conv_act = fil_w @ patch  # [F, L]
-            # t2 = time.time()
+        if fun_front is f.leaky_relu:
+            all_conv_out_bar = f.leaky_relu(all_conv_act_bar, negative_slope=slope)
+        else:
+            all_conv_out_bar = fun_front(all_conv_act_bar)
 
+        if in_feat == F_out:
+            H_out = W_out = int(math.sqrt(L_spatial))
+            conv_4d_bar = all_conv_out_bar.view(B, F_out, H_out, W_out)
+            pool_bar = f.adaptive_avg_pool2d(conv_4d_bar, (1, 1))
+            all_fc_in_bar = pool_bar.view(B, F_out, 1)          # [B, F, 1]
+        else:
+            all_fc_in_bar = all_conv_out_bar.reshape(B, -1, 1)  # [B, F*L, 1]
+
+        for i in range(B):
+            patch  = all_patches[i]
+            y_true = out_image[i]                               # [M, 1]
+
+            # ═══════ FILTER PATH: forward with FROZEN classifier fc_w_bar (Eq.11,14) ═══════
+            conv_act = fil_w @ patch                            # [F, L]
             if use_skip:
-                # ----- build the true ResNet identity skip -----
-                assert skip_src is not None, "skip_src must be provided when use_skip=True"
-                # a) grab X: the input of previous conv (conv 1) [C_in, H, W]
-                X = skip_src[i:i+1].to(DEVICE)[0]          # [C_in, H, W]  (input to conv1)
-                
-                s = int(skip_stride) if isinstance(skip_stride, (int,)) else int(skip_stride)
-                # b) spatial downsample if previous conv stride>1 → [C_in, H_out, W_out]
-                if s > 1:
-                    X = X[:, ::s, ::s]
+                conv_act = conv_act + all_skip_vecs[i]
 
-                C_in_prev = X.shape[0]
-                # c) zero-pad channels to F if C_in != F → [F, H_out, W_out]
-                if C_in_prev != F:
-                    diff      = F - C_in_prev
-                    pad_front = diff // 2
-                    pad_back  = diff - pad_front
-                    if pad_front > 0:
-                        X = torch.cat([X.new_zeros(pad_front, X.shape[1], X.shape[2]), X], dim=0)
-                    if pad_back > 0:
-                        X = torch.cat([X, X.new_zeros(pad_back, X.shape[1], X.shape[2])], dim=0)
-
-                # d) flatten to [F, L] so it matches conv_act
-                L = patch.shape[1]
-                skip_vec = X.view(F, L)
-
-                # print("------------skip_src:", skip_src[i].shape, "conv_act:", conv_act.shape, "skip_vec:", skip_vec.shape)
-
-                # e) add element-wise
-                conv_act = conv_act + skip_vec
-                # ------------------------------------------------
-            # t3 = time.time()
-
-            # 3) apply activation
             if fun_front is f.leaky_relu:
-                conv_out = f.leaky_relu(conv_act, negative_slope=slope)  # slope passed in
+                conv_out = f.leaky_relu(conv_act, negative_slope=slope)
             else:
                 conv_out = fun_front(conv_act)
 
-            conv_out_shape = conv_out.shape  # (F, L)
+            conv_out_shape = conv_out.shape                     # (F, L)
 
-            if in_feat == F:
-                # we expect conv_out is [F, H_out*W_out], so reshape to [1,F,H_out,W_out]
+            if in_feat == F_out:
                 H_out = W_out = int(math.sqrt(conv_out_shape[1]))
-                
-                conv_4d = conv_out.view(1, F, H_out, W_out)
-                pool_out = f.adaptive_avg_pool2d(conv_4d, (1,1))
-                fc_in    = pool_out.view(F,1)  # [64,1]
+                conv_4d = conv_out.view(1, F_out, H_out, W_out)
+                pool_out = f.adaptive_avg_pool2d(conv_4d, (1, 1))
+                fc_in = pool_out.view(F_out, 1)
             else:
-                # flatten for FC without adaptive average pooling
-                fc_in = conv_out.view(-1,1) #[F*L,1]
+                fc_in = conv_out.view(-1, 1)
 
-            # t4 = time.time()
-
-            # 4) FC forward + compute error
-            y_lin = fc_w @ fc_in
-
-            y_pred = fun_after(y_lin) # y shape = [10,1]
-
+            y_pred = fun_after(fc_w_bar @ fc_in)                # frozen W_bar
             e = y_true - y_pred
-            
-            # t5 = time.time()
 
-            # 5) backprop into FC‐inputs
-            e_fc = fc_w.t() @ e
-            if in_feat == F:
-                # L = H_out * W_out  (we used sqrt to find H_out in forward)
+            e_fc = fc_w_bar_t @ e                               # OPT-B: frozen W_bar^T
+            if in_feat == F_out:
                 L = patch.shape[1]
-                # e_fc is [F,1] = sum of gradients over L locations
-                # so each location gets e_fc / L
-                e_per_pos = e_fc / L              # [F,1]
-                # now expand to [F, L] and flatten back to [F*L, 1]
-                e_conv_out = e_per_pos.repeat(1, L).view(-1,1)
+                e_per_pos = e_fc / L
+                e_conv_out = e_per_pos.repeat(1, L).view(-1, 1)
             else:
-                e_conv_out = e_fc.view(-1,1)
-
-            # t5a = time.time()
-
-            # 6) backprop through activation
-            # dot_value =  value of activation function used in forward pass
-            # dot_value    = mf.derivative_fun(fun_front)(conv_act.flatten(), slope).view(-1, 1)
+                e_conv_out = e_fc.view(-1, 1)
 
             if fun_front is f.leaky_relu:
                 dv = torch.where(conv_act > 0,
-                                torch.ones_like(conv_act),
-                                torch.full_like(conv_act, float(slope)))
-                dot_value = dv.reshape(-1, 1)  
+                                 torch.ones_like(conv_act),
+                                 torch.full_like(conv_act, float(slope)))
+                dot_value = dv.reshape(-1, 1)
             else:
                 dot_value = mf.derivative_fun(fun_front)(conv_act.flatten(), slope).view(-1, 1)
 
-            e_conv_flat  = dot_value * e_conv_out
-            e_conv       = e_conv_flat.view(conv_out_shape)
+            e_conv_flat = dot_value * e_conv_out
+            e_conv      = e_conv_flat.view(conv_out_shape)
 
-            # t6 = time.time()
-            # 7) adjustment of alpha and gain term
+            # Lyapunov gain/alpha tuning
             if auto:
-                # t6a = time.time()
-
                 tuned_gain, alpha_w, alpha_v, _proxy, ok, reuse_cnt, tuned_cnt, ok0_cnt = _tune_gain_alpha_incremental(
                     e=e, fc_in=fc_in, e_conv=e_conv, patch=patch,
                     prev_gain=cur_gain, prev_aw=cur_alpha_w, prev_av=cur_alpha_v,
                     gain_init=gain, alpha_w_init=1.0, alpha_v_init=1.0,
                     max_iter=60, shrink=2.0, alpha_min=1e-3, gain_min=1e-4,
-                    reuse_cnt = cur_reuse_cnt, tuned_cnt = cur_tuned_cnt, ok0_cnt = cur_ok0_cnt
+                    reuse_cnt=cur_reuse_cnt, tuned_cnt=cur_tuned_cnt, ok0_cnt=cur_ok0_cnt
                 )
-
-                # if torch.cuda.is_available(): torch.cuda.synchronize()
-                # t6b = time.time()
-                cur_gain, cur_alpha_w, cur_alpha_v, cur_reuse_cnt, cur_tuned_cnt, cur_ok0_cnt = tuned_gain, float(alpha_w), float(alpha_v), reuse_cnt, tuned_cnt, ok0_cnt
+                cur_gain, cur_alpha_w, cur_alpha_v = tuned_gain, float(alpha_w), float(alpha_v)
+                cur_reuse_cnt, cur_tuned_cnt, cur_ok0_cnt = reuse_cnt, tuned_cnt, ok0_cnt
             else:
                 tuned_gain = cur_gain
                 alpha_w = torch.as_tensor(cur_alpha_w, device=DEVICE)
                 alpha_v = torch.as_tensor(cur_alpha_v, device=DEVICE)
-                # t6a = t6b = t6
 
-            # 8) weight updates
-            fc_w  = fc_w  + alpha_w * tuned_gain * (e @ fc_in.t())
+            # ===== FILTER UPDATE (Eq.15): current V_hat, frozen W_bar =====
             fil_w = fil_w + alpha_v * tuned_gain * (e_conv @ patch.t())
 
-            # if torch.cuda.is_available(): torch.cuda.synchronize()
-            # t7 = time.time()
+            # ═══════ CLASSIFIER PATH: precomputed features from frozen fil_w_bar (Eq.16,19) ═══════
+            fc_in_bar = all_fc_in_bar[i]                        # [feat_dim, 1]
+            y_c  = fun_after(fc_w @ fc_in_bar)
+            e_c  = y_true - y_c
 
-            # time logging #
-            # print sparsely (first few samples of a batch)
-            # if (i < 2):   # print more often for a quick look
-                # print(
-                # f"[solve2] im2col={t1-t0:.4f}s, convMM={t2-t1:.4f}s, "
-                # f"skip={t3-t2:.4f}s, act+gap={t4-t3:.4f}s, fc={t5-t4:.4f}s, "
-                # f"backtoFCinput={t5a-t5:.4f}s,"
-                # f"back+deriv={t6-t5a:.4f}s,"
-                # f"tune={t6b-t6a:.4f}s, upd={t7-t6b:.4f}s"
-                # )   
-        # print(f"[batch {batch_no}] reuse={cur_reuse_cnt}, tuned={cur_tuned_cnt}, ok0={cur_ok0_cnt}")     
+            # ===== CLASSIFIER UPDATE (Eq.19): current W_hat, frozen V_bar features =====
+            fc_w = fc_w + alpha_w * tuned_gain * (e_c @ fc_in_bar.t())
 
-    # reshape filter updates back to [F, C_in, kH, kW]
-    return fil_w.view_as(fil), fc_w, torch.as_tensor(cur_alpha_v, device=DEVICE), (cur_alpha_v*cur_gain), e, slope
+    return fil_w.view_as(fil), fc_w, torch.as_tensor(cur_alpha_v, device=DEVICE), (cur_alpha_v * cur_gain), e, slope
 
 # #### closed form ####
 # def inc_solve_2_layer_conv_fc_acce(
