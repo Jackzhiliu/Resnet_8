@@ -617,7 +617,7 @@ RESNET_SYSTEMS_CONFIG = [
 
 def build_resnet_multi_system(train_loader, n_classes=N_CLASSES):
     """Build one backbone (r6) + 6 auxiliary FC classifiers."""
-    backbone = r6(train_loader).to(device)
+    backbone = make_resnet_progressive(len(conv_list) - 1, train_loader).to(device)
 
     aux_classifiers = []
     with torch.no_grad():

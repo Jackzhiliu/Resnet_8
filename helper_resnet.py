@@ -341,8 +341,12 @@ def inc_solve_2_layer_conv_fc_acce(
             e_conv_flat = dot_value * e_conv_out
             e_conv      = e_conv_flat.view(conv_out_shape)
 
+            # Precompute filter gradient (shared between proxy check and update)
+            D_fil = e_conv @ patch.t()
+
             # Lyapunov gain/alpha tuning
-            if auto:
+            if auto and i == 1:
+                # Full iterative tuning at 2nd sample
                 tuned_gain, alpha_w, alpha_v, _proxy, ok, reuse_cnt, tuned_cnt, ok0_cnt = _tune_gain_alpha_incremental(
                     e=e, fc_in=fc_in, e_conv=e_conv, patch=patch,
                     prev_gain=cur_gain, prev_aw=cur_alpha_w, prev_av=cur_alpha_v,
@@ -352,13 +356,34 @@ def inc_solve_2_layer_conv_fc_acce(
                 )
                 cur_gain, cur_alpha_w, cur_alpha_v = tuned_gain, float(alpha_w), float(alpha_v)
                 cur_reuse_cnt, cur_tuned_cnt, cur_ok0_cnt = reuse_cnt, tuned_cnt, ok0_cnt
+            elif auto:
+                # Per-sample Lyapunov proxy check with closed-form shrink
+                # Reuses D_fil (no extra matmul), only scalar ops
+                tuned_gain = cur_gain
+                alpha_w = torch.as_tensor(cur_alpha_w, device=DEVICE)
+                alpha_v = torch.as_tensor(cur_alpha_v, device=DEVICE)
+
+                err2 = (e * e).sum()
+                fc2  = (fc_in * fc_in).sum()
+                D2   = (D_fil * D_fil).sum()
+                g2   = tuned_gain ** 2
+
+                neg = -4.0 * err2 * tuned_gain
+                pos = g2 * (alpha_w * err2 * fc2 + alpha_v * D2)
+
+                if (neg + pos > 0).item():
+                    scale = (0.9 * (-neg) / (pos + 1e-12)).clamp(max=1.0)
+                    alpha_w = alpha_w * scale
+                    alpha_v = alpha_v * scale
+                    cur_alpha_w = float(alpha_w)
+                    cur_alpha_v = float(alpha_v)
             else:
                 tuned_gain = cur_gain
                 alpha_w = torch.as_tensor(cur_alpha_w, device=DEVICE)
                 alpha_v = torch.as_tensor(cur_alpha_v, device=DEVICE)
 
-            # ===== FILTER UPDATE (Eq.15): current V_hat, frozen W_bar =====
-            fil_w = fil_w + alpha_v * tuned_gain * (e_conv @ patch.t())
+            # ===== FILTER UPDATE (Eq.15): reuse precomputed D_fil =====
+            fil_w = fil_w + alpha_v * tuned_gain * D_fil
 
             # ═══════ CLASSIFIER PATH: precomputed features from frozen fil_w_bar (Eq.16,19) ═══════
             fc_in_bar = all_fc_in_bar[i]                        # [feat_dim, 1]
